@@ -8,10 +8,10 @@ use signal_hook::{consts::SIGINT, consts::SIGTERM, iterator::Signals};
 use std::collections::{HashMap, HashSet};
 use std::os::fd::AsFd;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Reason for exiting the event loop
 enum LoopExitReason {
@@ -90,6 +90,10 @@ struct Cli {
     /// Enable debug output (individual touch events, etc.)
     #[arg(long)]
     debug: bool,
+
+    /// Only enable exclusion zones within this many seconds after keyboard input
+    #[arg(long, value_name = "SECONDS")]
+    typing_timeout: Option<f64>,
 }
 
 const VIRTUAL_DEVICE_NAME: &str = "Filtered Touchpad";
@@ -446,7 +450,132 @@ fn all_slots_blocked(slot_blocked: &HashMap<i32, bool>) -> bool {
     !slot_blocked.is_empty() && slot_blocked.values().all(|&blocked| blocked)
 }
 
+/// Check if a device has standard typing keys (to detect keyboards without grabbing)
+fn is_keyboard_device(device: &evdev::Device) -> bool {
+    if device.name() == Some(VIRTUAL_DEVICE_NAME) {
+        return false;
+    }
+    let Some(keys) = device.supported_keys() else {
+        return false;
+    };
+    keys.contains(KeyCode::KEY_A)
+        && keys.contains(KeyCode::KEY_Z)
+        && keys.contains(KeyCode::KEY_SPACE)
+}
+
+/// Return elapsed milliseconds since `start` (+1 so 0 means "no key pressed yet")
+fn elapsed_ms(start: Instant) -> u64 {
+    start.elapsed().as_millis() as u64 + 1
+}
+
+/// Check whether exclusion zones should currently block new touches
+fn zones_active(typing_timeout: Option<Duration>, last_key_ms: &AtomicU64, start: Instant) -> bool {
+    let Some(timeout) = typing_timeout else {
+        return true;
+    };
+    let last = last_key_ms.load(Ordering::Relaxed);
+    if last == 0 {
+        return false;
+    }
+    let now = elapsed_ms(start);
+    now.saturating_sub(last) <= timeout.as_millis() as u64
+}
+
+/// Watch keyboard devices (without grabbing) and update `last_key_ms` on key press/repeat
+fn spawn_keyboard_watcher(
+    running: Arc<AtomicBool>,
+    last_key_ms: Arc<AtomicU64>,
+    start: Instant,
+) -> thread::JoinHandle<()> {
+    thread::spawn(move || {
+        let mut keyboards: Vec<(PathBuf, evdev::Device)> = Vec::new();
+        let mut last_scan = Instant::now() - Duration::from_secs(10);
+
+        while running.load(Ordering::SeqCst) {
+            if last_scan.elapsed() >= Duration::from_secs(5) || keyboards.is_empty() {
+                let known: HashSet<PathBuf> = keyboards.iter().map(|(p, _)| p.clone()).collect();
+                for (path, dev) in evdev::enumerate() {
+                    if known.contains(&path) || !is_keyboard_device(&dev) {
+                        continue;
+                    }
+                    if dev.set_nonblocking(true).is_ok() {
+                        log::info!(
+                            "Watching keyboard for typing timeout: {} - {}",
+                            path.display(),
+                            dev.name().unwrap_or("Unknown")
+                        );
+                        keyboards.push((path, dev));
+                    }
+                }
+                last_scan = Instant::now();
+            }
+
+            if keyboards.is_empty() {
+                thread::sleep(Duration::from_millis(250));
+                continue;
+            }
+
+            let ready: Vec<(usize, PollFlags)> = {
+                let mut poll_fds: Vec<PollFd> = keyboards
+                    .iter()
+                    .map(|(_, dev)| PollFd::new(dev.as_fd(), PollFlags::POLLIN))
+                    .collect();
+
+                match poll(&mut poll_fds, 200u16) {
+                    Ok(0) => continue,
+                    Ok(_) => poll_fds
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(i, pfd)| {
+                            let revents = pfd.revents().unwrap_or(PollFlags::empty());
+                            (!revents.is_empty()).then_some((i, revents))
+                        })
+                        .collect(),
+                    Err(nix::errno::Errno::EINTR) => continue,
+                    Err(_) => {
+                        thread::sleep(Duration::from_millis(100));
+                        continue;
+                    }
+                }
+            };
+
+            let mut remove_indices = Vec::new();
+            for (i, revents) in ready {
+                if revents.contains(PollFlags::POLLERR) || revents.contains(PollFlags::POLLHUP) {
+                    remove_indices.push(i);
+                    continue;
+                }
+                if !revents.contains(PollFlags::POLLIN) {
+                    continue;
+                }
+                match keyboards[i].1.fetch_events() {
+                    Ok(events) => {
+                        let mut saw_key = false;
+                        for ev in events {
+                            if let evdev::EventSummary::Key(_, _, value) = ev.destructure() {
+                                if value != 0 {
+                                    saw_key = true;
+                                }
+                            }
+                        }
+                        if saw_key {
+                            last_key_ms.store(elapsed_ms(start), Ordering::Relaxed);
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+                    Err(_) => remove_indices.push(i),
+                }
+            }
+
+            for i in remove_indices.into_iter().rev() {
+                keyboards.swap_remove(i);
+            }
+        }
+    })
+}
+
 /// Run the main event loop
+#[allow(clippy::too_many_arguments)]
 fn run_event_loop(
     device: &mut evdev::Device,
     virtual_device: &mut VirtualDevice,
@@ -455,6 +584,9 @@ fn run_event_loop(
     block_taps: bool,
     x_bounds: AxisBounds,
     y_bounds: AxisBounds,
+    typing_timeout: Option<Duration>,
+    last_key_ms: &AtomicU64,
+    start: Instant,
 ) -> LoopExitReason {
     let device_name = device.name().unwrap_or("Unknown").to_string();
 
@@ -538,7 +670,9 @@ fn run_event_loop(
                         // Check if this is the first complete position
                         if old_x.is_none() {
                             if let Some(y) = old_y {
-                                if is_in_any_polygon(x, y, polygons) {
+                                if zones_active(typing_timeout, last_key_ms, start)
+                                    && is_in_any_polygon(x, y, polygons)
+                                {
                                     slot_blocked.insert(current_slot, true);
                                     log::debug!(
                                         "Slot {current_slot}: blocked (started at {x}, {y})"
@@ -557,7 +691,9 @@ fn run_event_loop(
                         // Check if this is the first complete position
                         if old_y.is_none() {
                             if let Some(x) = old_x {
-                                if is_in_any_polygon(x, y, polygons) {
+                                if zones_active(typing_timeout, last_key_ms, start)
+                                    && is_in_any_polygon(x, y, polygons)
+                                {
                                     slot_blocked.insert(current_slot, true);
                                     log::debug!(
                                         "Slot {current_slot}: blocked (started at {x}, {y})"
@@ -762,6 +898,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         polygon::visualize_zones(&polygons, x_size, y_size)
     );
 
+    let typing_timeout = match cli.typing_timeout {
+        Some(secs) if secs > 0.0 => Some(Duration::from_secs_f64(secs)),
+        Some(secs) => return Err(format!("--typing-timeout must be positive, got {secs}").into()),
+        None => None,
+    };
+    let start = Instant::now();
+    let last_key_ms = Arc::new(AtomicU64::new(0));
+    let _kb_watcher = typing_timeout.map(|timeout| {
+        log::info!(
+            "Exclusion zones active only within {:.2}s of keyboard input",
+            timeout.as_secs_f64()
+        );
+        spawn_keyboard_watcher(running.clone(), last_key_ms.clone(), start)
+    });
+
     // Main loop with reconnection support
     loop {
         match run_event_loop(
@@ -772,6 +923,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             cli.block_taps,
             x_bounds,
             y_bounds,
+            typing_timeout,
+            &last_key_ms,
+            start,
         ) {
             LoopExitReason::SignalReceived => {
                 log::info!("Shutting down...");
@@ -1152,5 +1306,33 @@ mod tests {
         assert_eq!(cli.margin_left, Some(0.0));
         assert_eq!(cli.margin_right, Some(0.0));
         assert_eq!(cli.margin_top, Some(0.0));
+    }
+
+    #[test]
+    fn test_cli_typing_timeout() {
+        let cli = Cli::parse_from(["unpalm", "--typing-timeout", "1.5"]);
+        assert_eq!(cli.typing_timeout, Some(1.5));
+    }
+
+    #[test]
+    fn test_zones_active_without_timeout() {
+        let start = Instant::now();
+        let last = AtomicU64::new(0);
+        assert!(zones_active(None, &last, start));
+    }
+
+    #[test]
+    fn test_zones_active_with_timeout() {
+        let start = Instant::now();
+        let last = AtomicU64::new(0);
+        let timeout = Some(Duration::from_millis(1500));
+        assert!(!zones_active(timeout, &last, start));
+
+        last.store(elapsed_ms(start), Ordering::Relaxed);
+        assert!(zones_active(timeout, &last, start));
+
+        let expired = AtomicU64::new(1);
+        let later = Instant::now() - Duration::from_secs(3);
+        assert!(!zones_active(timeout, &expired, later));
     }
 }
